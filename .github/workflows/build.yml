@@ -1,0 +1,143 @@
+name: Build CyberGram APK
+
+on:
+  push:
+    paths:
+      - 'cyber_patch.zip'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Тип сборки (release или debug)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h
+
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply cyber_patch.zip
+        run: |
+          if [ ! -f cyber_patch.zip ]; then
+            echo "ERROR: cyber_patch.zip не найден в корне репозитория!"
+            exit 1
+          fi
+          unzip -o cyber_patch.zip
+
+      - name: Inject APP_ID and APP_HASH (optional)
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_HASH: ${{ secrets.APP_HASH }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_HASH" ]; then
+            sed -i "s/public static int APP_ID = .*/public static int APP_ID = ${APP_ID};/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+            sed -i "s/public static String APP_HASH = .*/public static String APP_HASH = \"${APP_HASH}\";/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+            echo "Custom APP_ID and APP_HASH injected."
+          else
+            echo "Using default BuildVars.java keys."
+          fi
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK 36, NDK & CMake
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Generate temporary release.keystore
+        run: |
+          get_prop() {
+            grep -E "^$1=" gradle.properties 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '\r' | xargs
+          }
+
+          STORE_PASS="$(get_prop RELEASE_STORE_PASSWORD)"
+          KEY_PASS="$(get_prop RELEASE_KEY_PASSWORD)"
+          ALIAS="$(get_prop RELEASE_KEY_ALIAS)"
+
+          echo "" >> gradle.properties
+          if [ -z "$STORE_PASS" ]; then
+            STORE_PASS="cybergram123"
+            echo "RELEASE_STORE_PASSWORD=$STORE_PASS" >> gradle.properties
+          fi
+          if [ -z "$KEY_PASS" ]; then
+            KEY_PASS="cybergram123"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASS" >> gradle.properties
+          fi
+          if [ -z "$ALIAS" ]; then
+            ALIAS="cybergram"
+            echo "RELEASE_KEY_ALIAS=$ALIAS" >> gradle.properties
+          fi
+
+          mkdir -p TMessagesProj/config
+          rm -f TMessagesProj/config/release.keystore
+          keytool -genkeypair -v \
+            -keystore TMessagesProj/config/release.keystore \
+            -alias "$ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$STORE_PASS" \
+            -keypass "$KEY_PASS" \
+            -dname "CN=CyberGram, OU=Dev, O=CyberGram, L=NightCity, ST=NC, C=US"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build CyberGram APK (arm64-v8a)
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+        run: |
+          chmod +x gradlew
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            TASK=":TMessagesProj_App:assembleAfatDebug"
+          else
+            TASK=":TMessagesProj_App:assembleAfatRelease"
+          fi
+          ./gradlew "$TASK" -PCYBER_ABI=arm64-v8a --no-daemon --stacktrace
+
+      - name: Prepare APK artifact
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+        run: |
+          APK_PATH="$(find TMessagesProj_App/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: APK не найден после сборки!"
+            exit 1
+          fi
+          cp "$APK_PATH" "CyberGram-arm64-${BUILD_TYPE}.apk"
+          ls -lh "CyberGram-arm64-${BUILD_TYPE}.apk"
+
+      - name: Upload APK to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CyberGram-arm64-${{ inputs.build_type || 'release' }}
+          path: CyberGram-arm64-*.apk
+          retention-days: 14
+          
